@@ -63,10 +63,6 @@ $python = '.venv/Scripts/python.exe'
 | `items.parquet`, `events.parquet` | `s3://s3-student-mle-20261005-e9cf9bd995/recsys/data/` |
 | `top_popular.parquet`, `personal_als.parquet`, `similar.parquet`, `recommendations.parquet` | `s3://s3-student-mle-20261005-e9cf9bd995/recsys/recommendations/` |
 
-Для публикации задайте `S3_BUCKET` и доступы AWS в окружении. По умолчанию
-используются endpoint `https://storage.yandexcloud.net` и регион `ru-central1`.
-Команда проверяет размер объекта и SHA-256 в метаданных после загрузки.
-
 ```powershell
 $env:S3_BUCKET = 's3-student-mle-20261005-e9cf9bd995'
 & $python -m recsys publish
@@ -103,7 +99,7 @@ $python = '.venv/Scripts/python.exe'
 
 Для итогового расчёта используется вся история строго до 16 декабря 2022 года.
 На событиях 16–31 декабря оценены 752 870 пользователей с историей и хотя бы
-одним новым треком. Отложенная неделя 9–15 декабря используется для разметки
+одним новым треком. Отложенная неделя 9-15 декабря используется для разметки
 групп CatBoostRanker. Ранжировщик учитывает оценку ALS, популярность трека
 и доли исполнителя и жанра в истории пользователя.
 
