@@ -8,6 +8,7 @@ catboost==1.2.8
 threadpoolctl==3.8.0
 matplotlib==3.10.3
 jupyterlab==4.4.3
+ipywidgets==8.1.9
 fastapi==0.162.2
 uvicorn==0.54.0
 httpx==0.28.1
