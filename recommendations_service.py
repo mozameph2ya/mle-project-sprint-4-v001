@@ -1,20 +1,30 @@
-"""HTTP-сервис для выдачи офлайн-рекомендаций."""
+"""Музыкальные рекомендации по офлайн-выгрузкам и недавним прослушиваниям."""
 
 import os
+from collections import OrderedDict
 from contextlib import asynccontextmanager
+from itertools import zip_longest
 from pathlib import Path
+from threading import Lock
 from typing import Annotated, Literal
 
 import numpy as np
 import pyarrow.parquet as pq
 from fastapi import FastAPI, HTTPException, Query
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from recsys import TOP_K
 
 DEFAULT_ARTIFACTS = Path(__file__).resolve().parent / "recsys" / "recommendations"
 LIMIT = Annotated[int, Query(ge=1, le=TOP_K)]
-IDENTIFIER = Annotated[int, Query(ge=0, le=np.iinfo(np.int32).max)]
+IDENTIFIER = Annotated[int, Field(ge=0, le=np.iinfo(np.int32).max)]
+HISTORY_SIZE = 10
+MAX_USERS = 10_000
+
+
+class ListeningEvent(BaseModel):
+    user_id: IDENTIFIER
+    track_id: IDENTIFIER
 
 
 class Tracks(BaseModel):
@@ -23,11 +33,37 @@ class Tracks(BaseModel):
 
 class Recommendations(Tracks):
     user_id: int
-    source: Literal["personal", "popular"]
+    source: Literal["personal", "popular", "mixed", "online"]
 
 
 class SimilarTracks(Tracks):
     track_id: int
+
+
+class ListeningHistory:
+    """Последние уникальные треки, от новых к старым, в памяти одного процесса."""
+
+    def __init__(self):
+        self._tracks: OrderedDict[int, tuple[int, ...]] = OrderedDict()
+        self._lock = Lock()
+
+    def add(self, event: ListeningEvent) -> None:
+        with self._lock:
+            previous = self._tracks.pop(event.user_id, ())
+            recent = (event.track_id,) + tuple(
+                track for track in previous if track != event.track_id
+            )
+            self._tracks[event.user_id] = recent[:HISTORY_SIZE]
+            if len(self._tracks) > MAX_USERS:
+                self._tracks.popitem(last=False)
+
+    def get(self, user_id: int) -> tuple[int, ...]:
+        with self._lock:
+            return self._tracks.get(user_id, ())
+
+    def clear(self, user_id: int) -> None:
+        with self._lock:
+            self._tracks.pop(user_id, None)
 
 
 class TrackLists:
@@ -59,6 +95,37 @@ class RecommendationStore:
             raise ValueError("Топ популярных треков пуст")
         self.personal = TrackLists(directory / "recommendations.parquet", "user_id")
         self.similar = TrackLists(directory / "similar.parquet", "track_id")
+        self.history = ListeningHistory()
+
+    def recommend(self, user_id: int, limit: int) -> Recommendations:
+        history = self.history.get(user_id)
+        personal = self.personal.get(user_id, TOP_K)
+        offline = iter(personal or self.popular)
+        neighbors = [self.similar.get(track, TOP_K) for track in history]
+        # Сначала ближайший сосед каждого трека, затем второй и т. д.
+        online = (
+            track
+            for row in zip_longest(*neighbors)
+            for track in row
+            if track is not None
+        )
+        seen = set(history)
+        result = []
+        offline_source = "personal" if personal else "popular"
+        streams = [("online", online), (offline_source, offline)]
+        sources = set()
+        # После каждого успешного выбора передаём очередь другому источнику.
+        while streams and len(result) < limit:
+            name, stream = streams.pop(0)
+            track = next((t for t in stream if t not in seen), None)
+            if track is not None:
+                result.append(track)
+                seen.add(track)
+                sources.add(name)
+                streams.append((name, stream))
+
+        source = "mixed" if len(sources) == 2 else next(iter(sources), offline_source)
+        return Recommendations(user_id=user_id, source=source, track_ids=result)
 
 
 def create_app(artifacts: Path | None = None) -> FastAPI:
@@ -74,7 +141,7 @@ def create_app(artifacts: Path | None = None) -> FastAPI:
             application.state.store = None
 
     application = FastAPI(
-        title="Музыкальные рекомендации", version="1.0.0", lifespan=lifespan
+        title="Музыкальные рекомендации", version="1.1.0", lifespan=lifespan
     )
     application.state.store = None
 
@@ -88,15 +155,17 @@ def create_app(artifacts: Path | None = None) -> FastAPI:
             raise HTTPException(503, detail="Рекомендации ещё не загружены")
         return {"status": "ready"}
 
+    @application.post("/events", status_code=204)
+    def listen(event: ListeningEvent) -> None:
+        application.state.store.history.add(event)
+
+    @application.delete("/events", status_code=204)
+    def clear_history(user_id: IDENTIFIER) -> None:
+        application.state.store.history.clear(user_id)
+
     @application.get("/recommendations", response_model=Recommendations)
     def recommend(user_id: IDENTIFIER, limit: LIMIT = TOP_K) -> Recommendations:
-        store = application.state.store
-        personal = store.personal.get(user_id, limit)
-        return Recommendations(
-            user_id=user_id,
-            source="personal" if personal else "popular",
-            track_ids=personal or store.popular[:limit],
-        )
+        return application.state.store.recommend(user_id, limit)
 
     @application.get("/similar", response_model=SimilarTracks)
     def similar(track_id: IDENTIFIER, limit: LIMIT = TOP_K) -> SimilarTracks:
